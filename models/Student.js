@@ -35,6 +35,10 @@ const studentSchema = new mongoose.Schema({
         type: mongoose.Schema.Types.ObjectId,
         ref: 'Language'
     }],
+    extraLanguageIds: [{
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Language'
+    }],
     facultyId: {
         type: mongoose.Schema.Types.ObjectId,
         required: true,

@@ -32,6 +32,7 @@ const getStudents = async (req, res) => {
         const students = await Student.find(query)
             .populate('courseId', 'name')
             .populate('allowedLanguageIds', 'name')
+            .populate('extraLanguageIds', 'name')
             .populate('facultyId', 'name');
         res.status(200).json(students);
     } catch (error) {
@@ -40,7 +41,7 @@ const getStudents = async (req, res) => {
 };
 
 const createStudent = async (req, res) => {
-    const { name, email, password, batchTime, contact, parentContact, courseId, allowedLanguageIds, panel } = req.body;
+    const { name, email, password, batchTime, contact, parentContact, courseId, allowedLanguageIds, extraLanguageIds, panel } = req.body;
 
     if (!name || !email || !password || !batchTime || !contact || !parentContact || !courseId) {
         return res.status(400).json({ message: 'Please add all fields' });
@@ -80,6 +81,7 @@ const createStudent = async (req, res) => {
             parentContact,
             courseId,
             allowedLanguageIds: allowedLanguageIds || [],
+            extraLanguageIds: extraLanguageIds || [],
             facultyId: req.user.id,
             panel: panel || 'live'
         });
@@ -110,7 +112,7 @@ const updateStudent = async (req, res) => {
 
         const updatedStudent = await Student.findByIdAndUpdate(req.params.id, req.body, {
             new: true,
-        }).populate('courseId', 'name').populate('allowedLanguageIds', 'name');
+        }).populate('courseId', 'name').populate('allowedLanguageIds', 'name').populate('extraLanguageIds', 'name');
 
         res.status(200).json(updatedStudent);
     } catch (error) {
@@ -145,6 +147,7 @@ const getMe = async (req, res) => {
         const student = await Student.findOne({ email: req.user.email })
             .populate('courseId', 'name')
             .populate('allowedLanguageIds', 'name')
+            .populate('extraLanguageIds', 'name')
             .populate('facultyId', 'name');
 
         if (!student) {
