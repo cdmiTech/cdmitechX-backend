@@ -6,6 +6,7 @@ const Student = require('../models/Student');
 
 // Initialize Firebase Admin - Primary Project
 let secondaryAdminApp;
+let tertiaryAdminApp;
 if (!admin.apps.length) {
     admin.initializeApp({
         credential: admin.credential.cert({
@@ -39,6 +40,30 @@ try {
     }
 } catch (initErr) {
     console.error('[Firebase] Failed to initialize secondary admin app:', initErr.message);
+}
+
+// Initialize Firebase Admin - Tertiary Project
+try {
+    if (process.env.FIREBASE_PROJECT_ID_3 && process.env.FIREBASE_CLIENT_EMAIL_3 && process.env.FIREBASE_PRIVATE_KEY_3) {
+        const existingApp3 = admin.apps.find(app => app.name === 'app3');
+        if (!existingApp3) {
+            tertiaryAdminApp = admin.initializeApp({
+                credential: admin.credential.cert({
+                    project_id: process.env.FIREBASE_PROJECT_ID_3,
+                    client_email: process.env.FIREBASE_CLIENT_EMAIL_3,
+                    private_key: process.env.FIREBASE_PRIVATE_KEY_3.replace(/\\n/g, '\n'),
+                }),
+            }, 'app3');
+            console.log('[Firebase] Tertiary admin app initialized:', process.env.FIREBASE_PROJECT_ID_3);
+        } else {
+            tertiaryAdminApp = existingApp3;
+            console.log('[Firebase] Tertiary admin app reused:', process.env.FIREBASE_PROJECT_ID_3);
+        }
+    } else {
+        console.warn('[Firebase] Tertiary project env vars missing — Firebase-3 admin inactive.');
+    }
+} catch (initErr) {
+    console.error('[Firebase] Failed to initialize tertiary admin app:', initErr.message);
 }
 // Generate JWT
 const generateToken = (id, role) => {
@@ -175,48 +200,36 @@ const googleLogin = async (req, res) => {
         console.log('[googleLogin] Token audience (project):', audience);
         console.log('[googleLogin] Project1 ID:', process.env.FIREBASE_PROJECT_ID);
         console.log('[googleLogin] Project2 ID:', process.env.FIREBASE_PROJECT_ID_2);
+        console.log('[googleLogin] Project3 ID:', process.env.FIREBASE_PROJECT_ID_3);
         console.log('[googleLogin] secondaryAdminApp exists:', !!secondaryAdminApp);
+        console.log('[googleLogin] tertiaryAdminApp exists:', !!tertiaryAdminApp);
 
-        // Verify token: try the matching project first, then fall back to the other
-        if (audience === process.env.FIREBASE_PROJECT_ID_2 && secondaryAdminApp) {
-            // Token is from Project 2
+        const firebaseApps = [
+            { id: 1, projectId: process.env.FIREBASE_PROJECT_ID, app: admin.app() },
+            secondaryAdminApp ? { id: 2, projectId: process.env.FIREBASE_PROJECT_ID_2, app: secondaryAdminApp } : null,
+            tertiaryAdminApp ? { id: 3, projectId: process.env.FIREBASE_PROJECT_ID_3, app: tertiaryAdminApp } : null,
+        ].filter(Boolean);
+
+        // Try the matching audience project first, then fall back across remaining projects (newest first)
+        const orderedApps = [
+            ...firebaseApps.filter(entry => audience && entry.projectId === audience),
+            ...firebaseApps.filter(entry => !audience || entry.projectId !== audience).reverse(),
+        ];
+
+        let lastVerifyError;
+        for (const entry of orderedApps) {
             try {
-                decodedToken = await secondaryAdminApp.auth().verifyIdToken(token);
-                console.log('[googleLogin] Verified with Project 2 (secondary)');
-            } catch (err2) {
-                console.warn('[googleLogin] Project 2 verification failed, trying Project 1 fallback:', err2.message);
-                decodedToken = await admin.auth().verifyIdToken(token);
-                console.log('[googleLogin] Verified with Project 1 (primary) fallback');
+                decodedToken = await entry.app.auth().verifyIdToken(token);
+                console.log(`[googleLogin] Verified with Project ${entry.id}`);
+                break;
+            } catch (verifyErr) {
+                lastVerifyError = verifyErr;
+                console.warn(`[googleLogin] Project ${entry.id} verification failed:`, verifyErr.message);
             }
-        } else if (audience === process.env.FIREBASE_PROJECT_ID) {
-            // Token is from Project 1
-            try {
-                decodedToken = await admin.auth().verifyIdToken(token);
-                console.log('[googleLogin] Verified with Project 1 (primary)');
-            } catch (err1) {
-                console.warn('[googleLogin] Project 1 verification failed, trying Project 2 fallback:', err1.message);
-                if (secondaryAdminApp) {
-                    decodedToken = await secondaryAdminApp.auth().verifyIdToken(token);
-                    console.log('[googleLogin] Verified with Project 2 (secondary) fallback');
-                } else {
-                    throw err1;
-                }
-            }
-        } else {
-            // Unknown audience — try Project 2 first (new default), then Project 1
-            console.warn('[googleLogin] Unknown token audience:', audience, '— trying both projects');
-            try {
-                if (secondaryAdminApp) {
-                    decodedToken = await secondaryAdminApp.auth().verifyIdToken(token);
-                    console.log('[googleLogin] Verified with Project 2 (secondary) for unknown audience');
-                } else {
-                    decodedToken = await admin.auth().verifyIdToken(token);
-                    console.log('[googleLogin] Verified with Project 1 (primary) for unknown audience');
-                }
-            } catch (errUnknown) {
-                decodedToken = await admin.auth().verifyIdToken(token);
-                console.log('[googleLogin] Verified with Project 1 (primary) fallback for unknown audience');
-            }
+        }
+
+        if (!decodedToken) {
+            throw lastVerifyError || new Error('No Firebase admin app could verify token');
         }
 
         const { email, name, uid: googleId } = decodedToken;
@@ -474,22 +487,24 @@ const checkEmail = async (req, res) => {
         let firebaseProject = null;
 
         if (user) {
-            // Check if they exist in Firebase-1
-            try {
-                await admin.auth().getUserByEmail(targetEmail);
-                firebaseProject = 1;
-            } catch (err1) {
-                // If not in Firebase-1, check Firebase-2
-                if (typeof secondaryAdminApp !== 'undefined' && secondaryAdminApp) {
-                    try {
-                        await secondaryAdminApp.auth().getUserByEmail(targetEmail);
-                        firebaseProject = 2;
-                    } catch (err2) {
-                        firebaseProject = 1; // Default fallback if missing from both
-                    }
-                } else {
-                    firebaseProject = 1;
+            const appsToCheck = [
+                { id: 1, app: admin.app() },
+                secondaryAdminApp ? { id: 2, app: secondaryAdminApp } : null,
+                tertiaryAdminApp ? { id: 3, app: tertiaryAdminApp } : null,
+            ].filter(Boolean);
+
+            for (const entry of appsToCheck) {
+                try {
+                    await entry.app.auth().getUserByEmail(targetEmail);
+                    firebaseProject = entry.id;
+                    break;
+                } catch {
+                    // Not in this Firebase project, check next
                 }
+            }
+
+            if (!firebaseProject) {
+                firebaseProject = 1; // Default fallback if missing from all
             }
         }
 
