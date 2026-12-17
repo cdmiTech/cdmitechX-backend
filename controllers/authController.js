@@ -40,6 +40,76 @@ try {
 } catch (initErr) {
     console.error('[Firebase] Failed to initialize secondary admin app:', initErr.message);
 }
+// Maximum users allowed per Firebase project before routing to the next project
+const MAX_FIREBASE_USERS = Math.max(1, parseInt(process.env.FIREBASE_MAX_USERS, 10) || 100);
+
+const countFirebaseUsers = async (authInstance, limit = MAX_FIREBASE_USERS) => {
+    let count = 0;
+    let nextPageToken;
+    do {
+        const result = await authInstance.listUsers(1000, nextPageToken);
+        count += result.users.length;
+        nextPageToken = result.pageToken;
+        if (count >= limit) {
+            return count;
+        }
+    } while (nextPageToken);
+    return count;
+};
+
+// Check Firebase-1 first for available user space, then fall back to Firebase-2
+const getAvailableFirebaseProject = async () => {
+    let firebase1Count = null;
+    let firebase2Count = null;
+    let firebase1Checked = false;
+    let firebase2Checked = false;
+    let firebase1Available = false;
+    let firebase2Available = false;
+
+    try {
+        firebase1Count = await countFirebaseUsers(admin.auth(), MAX_FIREBASE_USERS);
+        firebase1Checked = true;
+        firebase1Available = firebase1Count < MAX_FIREBASE_USERS;
+    } catch (err1) {
+        console.warn('[Firebase] Failed to count Project 1 users:', err1.message);
+    }
+
+    if (firebase1Available) {
+        return {
+            project: 1,
+            firebase1Available: true,
+            firebase2Available: !!secondaryAdminApp,
+            allFull: false,
+            firebase1Count,
+            firebase2Count,
+            limit: MAX_FIREBASE_USERS
+        };
+    }
+
+    if (secondaryAdminApp) {
+        try {
+            firebase2Count = await countFirebaseUsers(secondaryAdminApp.auth(), MAX_FIREBASE_USERS);
+            firebase2Checked = true;
+            firebase2Available = firebase2Count < MAX_FIREBASE_USERS;
+        } catch (err2) {
+            console.warn('[Firebase] Failed to count Project 2 users:', err2.message);
+        }
+    }
+
+    const project = firebase2Available ? 2 : (!firebase1Checked && !firebase2Checked ? 1 : null);
+    const allFull = project === null;
+
+    return {
+        project,
+        firebase1Available,
+        firebase2Available,
+        allFull,
+        firebase1Count,
+        firebase2Count,
+        limit: MAX_FIREBASE_USERS
+    };
+};
+
 // Generate JWT
 const generateToken = (id, role) => {
     return jwt.sign({ id, role }, process.env.JWT_SECRET, {
@@ -459,6 +529,19 @@ const seedDefaultFaculty = async () => {
     }
 };
 
+// @desc    Get available Firebase project for new Google sign-ins (checks Firebase-1 first, then Firebase-2)
+// @route   GET /api/auth/firebase-availability
+// @access  Public
+const getFirebaseAvailability = async (req, res) => {
+    try {
+        const availability = await getAvailableFirebaseProject();
+        res.json(availability);
+    } catch (error) {
+        console.error('Firebase availability error:', error);
+        res.status(500).json({ message: 'Failed to check Firebase availability' });
+    }
+};
+
 // @desc    Check if an email exists in MongoDB and determine Firebase project
 // @route   POST /api/auth/check-email
 // @access  Public
@@ -472,6 +555,9 @@ const checkEmail = async (req, res) => {
         const user = await User.findOne({ email: targetEmail });
         
         let firebaseProject = null;
+        let availableProject = null;
+        let allFull = false;
+        let firebase2Available = false;
 
         if (user) {
             // Check if they exist in Firebase-1
@@ -485,15 +571,30 @@ const checkEmail = async (req, res) => {
                         await secondaryAdminApp.auth().getUserByEmail(targetEmail);
                         firebaseProject = 2;
                     } catch (err2) {
-                        firebaseProject = 1; // Default fallback if missing from both
+                        const availability = await getAvailableFirebaseProject();
+                        firebaseProject = availability.project || 1;
+                        availableProject = availability.project;
+                        allFull = availability.allFull;
+                        firebase2Available = availability.firebase2Available;
                     }
                 } else {
                     firebaseProject = 1;
                 }
             }
+        } else {
+            const availability = await getAvailableFirebaseProject();
+            availableProject = availability.project;
+            allFull = availability.allFull;
+            firebase2Available = availability.firebase2Available;
         }
 
-        res.json({ exists: !!user, firebaseProject });
+        res.json({
+            exists: !!user,
+            firebaseProject,
+            availableProject,
+            allFull,
+            firebase2Available
+        });
     } catch (error) {
         console.error('Check email error:', error);
         res.status(500).json({ message: 'Server error' });
@@ -508,5 +609,6 @@ module.exports = {
     getProfile,
     seedAdmin,
     seedDefaultFaculty,
-    checkEmail
+    checkEmail,
+    getFirebaseAvailability
 };
