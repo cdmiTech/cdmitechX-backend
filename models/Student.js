@@ -68,12 +68,6 @@ const studentSchema = new mongoose.Schema({
         type: String,
         enum: ['live', 'local'],
         default: 'live'
-    },
-    pcNumber: {
-        type: Number,
-        min: 1,
-        max: 30,
-        default: null
     }
 }, { timestamps: true });
 

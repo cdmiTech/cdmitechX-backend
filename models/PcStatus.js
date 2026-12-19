@@ -9,12 +9,17 @@ const pcStatusSchema = new mongoose.Schema({
     },
     batchTime: {
         type: String,
-        required: true // Specific batch time (for demo) or 'ALL' (for not_working)
+        required: true // Specific batch time (for assigned / demo) or 'ALL' (for not_working)
     },
     status: {
         type: String,
-        enum: ['demo', 'not_working'],
+        enum: ['assigned', 'demo', 'not_working'],
         required: true
+    },
+    studentId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Student',
+        default: null
     },
     demoStudentName: {
         type: String,

@@ -1,5 +1,4 @@
 const Student = require('../models/Student');
-const PcStatus = require('../models/PcStatus');
 const User = require('../models/User');
 const Course = require('../models/Course');
 const Language = require('../models/Language');
@@ -103,58 +102,6 @@ const updateStudent = async (req, res) => {
 
         if (!student) {
             return res.status(404).json({ message: 'Student not found' });
-        }
-
-        // Handle PC assignment validation only when pcNumber or batchTime is being updated
-        const hasPcField = Object.prototype.hasOwnProperty.call(req.body, 'pcNumber');
-        const hasBatchField = Object.prototype.hasOwnProperty.call(req.body, 'batchTime');
-
-        if (hasPcField || (hasBatchField && student.pcNumber)) {
-            let nextPc = hasPcField ? req.body.pcNumber : student.pcNumber;
-            if (nextPc === '' || nextPc === null || nextPc === undefined) {
-                req.body.pcNumber = null;
-                nextPc = null;
-            } else {
-                nextPc = parseInt(nextPc, 10);
-                if (!Number.isInteger(nextPc) || nextPc < 1 || nextPc > 30) {
-                    return res.status(400).json({ message: 'PC number must be between 1 and 30' });
-                }
-                req.body.pcNumber = nextPc;
-            }
-
-            if (nextPc !== null) {
-                const targetBatchTime = hasBatchField ? req.body.batchTime : student.batchTime;
-
-                const notWorking = await PcStatus.findOne({
-                    pcNumber: nextPc,
-                    batchTime: 'ALL',
-                    status: 'not_working'
-                });
-                if (notWorking) {
-                    return res.status(400).json({ message: `PC ${nextPc} is marked as Not Working` });
-                }
-
-                const existingOccupant = await Student.findOne({
-                    _id: { $ne: student._id },
-                    batchTime: targetBatchTime,
-                    courseCompleted: { $ne: true },
-                    jobDone: { $ne: true },
-                    pcNumber: nextPc
-                }).select('name');
-
-                if (existingOccupant) {
-                    return res.status(400).json({
-                        message: `PC ${nextPc} is already assigned to ${existingOccupant.name} in ${targetBatchTime} batch`
-                    });
-                }
-
-                // Clear any demo placeholder on this PC for this batch once a real student is seated there
-                await PcStatus.deleteOne({
-                    pcNumber: nextPc,
-                    batchTime: targetBatchTime,
-                    status: 'demo'
-                });
-            }
         }
 
         // If password is being updated, hash it

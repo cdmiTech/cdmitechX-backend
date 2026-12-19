@@ -12,36 +12,35 @@ const getPcOverview = async (req, res) => {
         const requestedBatch = req.query.batchTime;
         const selectedBatch = VALID_BATCHES.includes(requestedBatch) ? requestedBatch : VALID_BATCHES[0];
 
-        const [assignedStudents, statusRecords] = await Promise.all([
-            Student.find({
-                batchTime: selectedBatch,
-                courseCompleted: { $ne: true },
-                jobDone: { $ne: true },
-                pcNumber: { $gte: 1, $lte: TOTAL_PCS }
-            })
-                .select('name email batchTime pcNumber courseId facultyId')
-                .populate('courseId', 'name')
-                .populate('facultyId', 'name'),
-            PcStatus.find({
-                $or: [
-                    { batchTime: 'ALL', status: 'not_working' },
-                    { batchTime: selectedBatch, status: 'demo' }
-                ]
-            })
-        ]);
-
-        const studentByPc = new Map();
-        assignedStudents.forEach((student) => {
-            if (student.pcNumber && !studentByPc.has(student.pcNumber)) {
-                studentByPc.set(student.pcNumber, student);
-            }
+        const statusRecords = await PcStatus.find({
+            $or: [
+                { batchTime: 'ALL', status: 'not_working' },
+                { batchTime: selectedBatch }
+            ]
+        }).populate({
+            path: 'studentId',
+            select: 'name email batchTime courseCompleted jobDone courseId facultyId',
+            populate: [
+                { path: 'courseId', select: 'name' },
+                { path: 'facultyId', select: 'name' }
+            ]
         });
 
         const notWorkingSet = new Set();
+        const assignedByPc = new Map();
         const demoByPc = new Map();
+
         statusRecords.forEach((record) => {
             if (record.status === 'not_working' && record.batchTime === 'ALL') {
                 notWorkingSet.add(record.pcNumber);
+            } else if (
+                record.status === 'assigned' &&
+                record.batchTime === selectedBatch &&
+                record.studentId &&
+                !record.studentId.courseCompleted &&
+                !record.studentId.jobDone
+            ) {
+                assignedByPc.set(record.pcNumber, record.studentId);
             } else if (record.status === 'demo' && record.batchTime === selectedBatch) {
                 demoByPc.set(record.pcNumber, record);
             }
@@ -57,7 +56,7 @@ const getPcOverview = async (req, res) => {
 
         const pcs = [];
         for (let pcNumber = 1; pcNumber <= TOTAL_PCS; pcNumber++) {
-            const assignedStudent = studentByPc.get(pcNumber);
+            const assignedStudent = assignedByPc.get(pcNumber);
             const demoEntry = demoByPc.get(pcNumber);
 
             if (notWorkingSet.has(pcNumber)) {
@@ -113,7 +112,7 @@ const getPcOverview = async (req, res) => {
     }
 };
 
-// @desc    Update PC status (demo, not_working, or available)
+// @desc    Update PC status (assigned, demo, not_working, or available) for a batch
 // @route   PUT /api/pcs/:pcNumber
 // @access  Private (Faculty/Admin)
 const updatePcStatus = async (req, res) => {
@@ -123,8 +122,8 @@ const updatePcStatus = async (req, res) => {
             return res.status(400).json({ message: `PC number must be between 1 and ${TOTAL_PCS}` });
         }
 
-        const { status, batchTime, demoStudentName } = req.body;
-        if (!['demo', 'not_working', 'available'].includes(status)) {
+        const { status, batchTime, demoStudentName, studentId } = req.body;
+        if (!['assigned', 'demo', 'not_working', 'available'].includes(status)) {
             return res.status(400).json({ message: 'Invalid PC status' });
         }
 
@@ -133,7 +132,7 @@ const updatePcStatus = async (req, res) => {
         if (status === 'available') {
             await Promise.all([
                 PcStatus.deleteOne({ pcNumber, batchTime: 'ALL', status: 'not_working' }),
-                PcStatus.deleteOne({ pcNumber, batchTime: selectedBatch, status: 'demo' })
+                PcStatus.deleteOne({ pcNumber, batchTime: selectedBatch })
             ]);
             return res.status(200).json({ pcNumber, status: 'available' });
         }
@@ -141,10 +140,77 @@ const updatePcStatus = async (req, res) => {
         if (status === 'not_working') {
             await PcStatus.findOneAndUpdate(
                 { pcNumber, batchTime: 'ALL' },
-                { pcNumber, batchTime: 'ALL', status: 'not_working', demoStudentName: '', updatedBy: req.user.id },
+                {
+                    pcNumber,
+                    batchTime: 'ALL',
+                    status: 'not_working',
+                    studentId: null,
+                    demoStudentName: '',
+                    updatedBy: req.user.id
+                },
                 { upsert: true, new: true }
             );
             return res.status(200).json({ pcNumber, status: 'not_working' });
+        }
+
+        const notWorking = await PcStatus.findOne({ pcNumber, batchTime: 'ALL', status: 'not_working' });
+        if (notWorking) {
+            return res.status(400).json({ message: `PC ${pcNumber} is currently marked as Not Working` });
+        }
+
+        if (status === 'assigned') {
+            if (!studentId) {
+                return res.status(400).json({ message: 'Please select a student to assign' });
+            }
+
+            const student = await Student.findById(studentId).select('name courseCompleted jobDone');
+            if (!student) {
+                return res.status(404).json({ message: 'Student not found' });
+            }
+            if (student.courseCompleted || student.jobDone) {
+                return res.status(400).json({ message: 'Cannot assign PC to a completed or deactivated student' });
+            }
+
+            const existingSeat = await PcStatus.findOne({
+                pcNumber,
+                batchTime: selectedBatch,
+                status: 'assigned'
+            }).populate('studentId', 'name courseCompleted jobDone');
+
+            if (
+                existingSeat &&
+                existingSeat.studentId &&
+                !existingSeat.studentId.courseCompleted &&
+                !existingSeat.studentId.jobDone &&
+                existingSeat.studentId._id.toString() !== studentId.toString()
+            ) {
+                return res.status(400).json({
+                    message: `PC ${pcNumber} is already assigned to ${existingSeat.studentId.name} in ${selectedBatch} batch`
+                });
+            }
+
+            // Ensure a student only occupies one PC per batch while allowing multi-batch assignments
+            await PcStatus.deleteMany({
+                batchTime: selectedBatch,
+                status: 'assigned',
+                studentId,
+                pcNumber: { $ne: pcNumber }
+            });
+
+            const updated = await PcStatus.findOneAndUpdate(
+                { pcNumber, batchTime: selectedBatch },
+                {
+                    pcNumber,
+                    batchTime: selectedBatch,
+                    status: 'assigned',
+                    studentId,
+                    demoStudentName: '',
+                    updatedBy: req.user.id
+                },
+                { upsert: true, new: true }
+            );
+
+            return res.status(200).json(updated);
         }
 
         // status === 'demo'
@@ -153,27 +219,33 @@ const updatePcStatus = async (req, res) => {
             return res.status(400).json({ message: 'Please enter the demo student name' });
         }
 
-        const notWorking = await PcStatus.findOne({ pcNumber, batchTime: 'ALL', status: 'not_working' });
-        if (notWorking) {
-            return res.status(400).json({ message: `PC ${pcNumber} is currently marked as Not Working` });
-        }
-
-        const existingStudent = await Student.findOne({
+        const existingAssigned = await PcStatus.findOne({
+            pcNumber,
             batchTime: selectedBatch,
-            courseCompleted: { $ne: true },
-            jobDone: { $ne: true },
-            pcNumber
-        }).select('name');
+            status: 'assigned'
+        }).populate('studentId', 'name courseCompleted jobDone');
 
-        if (existingStudent) {
+        if (
+            existingAssigned &&
+            existingAssigned.studentId &&
+            !existingAssigned.studentId.courseCompleted &&
+            !existingAssigned.studentId.jobDone
+        ) {
             return res.status(400).json({
-                message: `PC ${pcNumber} is already assigned to ${existingStudent.name} in ${selectedBatch} batch`
+                message: `PC ${pcNumber} is already assigned to ${existingAssigned.studentId.name} in ${selectedBatch} batch`
             });
         }
 
         const updated = await PcStatus.findOneAndUpdate(
             { pcNumber, batchTime: selectedBatch },
-            { pcNumber, batchTime: selectedBatch, status: 'demo', demoStudentName: trimmedName, updatedBy: req.user.id },
+            {
+                pcNumber,
+                batchTime: selectedBatch,
+                status: 'demo',
+                studentId: null,
+                demoStudentName: trimmedName,
+                updatedBy: req.user.id
+            },
             { upsert: true, new: true }
         );
 
