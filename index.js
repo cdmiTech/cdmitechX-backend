@@ -32,6 +32,7 @@ app.use('/api/materials', require('./routes/materialRoutes'));
 app.use('/api/reports', require('./routes/reportRoutes'));
 app.use('/api/announcements', require('./routes/announcementRoutes'));
 app.use('/api/success-students', require('./routes/successStudentRoutes'));
+app.use('/api/pcs', require('./routes/pcRoutes'));
 
 const PORT = process.env.PORT || 5000;
 
